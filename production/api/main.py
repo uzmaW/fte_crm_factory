@@ -136,7 +136,8 @@ async def verify_admin_auth(request: Request) -> bool:
 async def web_form_ui():
     """Serve the web form HTML page."""
     from production.api.templates import WEB_FORM_HTML
-    return HTMLResponse(content=WEB_FORM_HTML)
+    html = WEB_FORM_HTML.replace("{{RECAPTCHA_SITE_KEY}}", settings.recaptcha_site_key)
+    return HTMLResponse(content=html)
 
 
 @app.get("/health")

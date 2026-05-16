@@ -234,9 +234,14 @@ WEB_FORM_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <script src="https://www.google.com/recaptcha/api.js?render={{RECAPTCHA_SITE_KEY}}" id="recaptcha-script"></script>
   <script>
     const RECAPTCHA_SITE_KEY = '{{RECAPTCHA_SITE_KEY}}';
+    if (RECAPTCHA_SITE_KEY && RECAPTCHA_SITE_KEY !== '{{RECAPTCHA_SITE_KEY}}') {
+      var s = document.createElement('script');
+      s.src = 'https://www.google.com/recaptcha/api.js?render=' + RECAPTCHA_SITE_KEY;
+      s.id = 'recaptcha-script';
+      document.head.appendChild(s);
+    }
 
     const form = document.getElementById('supportForm');
     const btn = document.getElementById('submitBtn');
