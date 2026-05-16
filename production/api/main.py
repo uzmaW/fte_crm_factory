@@ -2,11 +2,15 @@
 FastAPI Application – Customer Success Digital FTE
 Endpoints:
   POST /webhook/whatsapp        – Twilio WhatsApp inbound webhook
-  POST /api/web-form            – Web form submission
+  POST /api/web-form            – Web form submission (with reCAPTCHA v3)
   GET  /api/ticket/{id}         – Ticket status + response
   GET  /api/metrics             – Live metrics summary
   GET  /health                  – Health check
   GET  /                        – Web form UI (HTML)
+  POST /api/admin/employee/onboard  – Create Workspace user + send reset email
+  POST /api/admin/password-reset    – Trigger password reset email
+  POST /api/password-reset/confirm  – Validate token, set new password
+  GET  /password-reset              – Password reset HTML page
 """
 from __future__ import annotations
 
@@ -15,7 +19,7 @@ import json
 import structlog
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, Form, Request, HTTPException, BackgroundTasks
@@ -30,6 +34,7 @@ from production.channels.slack_handler import verify_slack_signature, parse_slac
 from production.channels.teams_handler import parse_teams_activity
 from production.channels.sms_handler import parse_sms_webhook, validate_twilio_signature
 from production.database.queries import get_pool, close_pool, get_ticket
+from production.integrations.recaptcha import verify_recaptcha_token
 
 logger = structlog.get_logger(__name__)
 settings = get_settings()
@@ -104,6 +109,27 @@ async def publish_to_kafka(message: dict) -> bool:
     return False
 
 
+# ─── Admin Authentication ─────────────────────────────────────────────────
+
+async def verify_admin_auth(request: Request) -> bool:
+    """Verify admin access via API key header or JWT token."""
+    api_key = request.headers.get("X-Admin-Key", "")
+    if settings.admin_api_key and api_key == settings.admin_api_key:
+        return True
+
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer ") and settings.admin_jwt_secret:
+        try:
+            import jwt
+            token = auth_header.split(" ", 1)[1]
+            jwt.decode(token, settings.admin_jwt_secret, algorithms=["HS256"])
+            return True
+        except Exception:
+            return False
+
+    return False
+
+
 # ─── Routes ────────────────────────────────────────────────────────────────────
 
 @app.get("/", response_class=HTMLResponse)
@@ -164,11 +190,22 @@ class WebFormRequest(BaseModel):
     category: str = Field("general", description="general | technical | billing | feedback")
     message: str = Field(..., min_length=10, max_length=5000)
     priority: str = Field("medium", description="low | medium | high")
+    recaptcha_token: str = Field("", description="reCAPTCHA v3 token")
 
 
 @app.post("/api/web-form")
 async def submit_web_form(payload: WebFormRequest, background_tasks: BackgroundTasks):
     """Accept web form submission and queue for processing."""
+    # Verify reCAPTCHA v3
+    if settings.recaptcha_secret_key:
+        recaptcha_result = await verify_recaptcha_token(payload.recaptcha_token)
+        if not recaptcha_result["success"]:
+            logger.warning("web_form_recaptcha_failed", score=recaptcha_result.get("score"))
+            raise HTTPException(
+                status_code=403,
+                detail="reCAPTCHA verification failed. Please try again.",
+            )
+
     form_id = str(uuid.uuid4())
     raw_msg = {
         "email": payload.email,
@@ -514,3 +551,124 @@ async def dashboard_live():
             "open_tickets": [],
             "error": str(exc),
         }
+
+
+# ─── Password Reset Page ──────────────────────────────────────────────────
+
+@app.get("/password-reset", response_class=HTMLResponse)
+async def password_reset_page(token: str = ""):
+    """Serve the password reset HTML page."""
+    from production.api.templates import PASSWORD_RESET_HTML
+    return HTMLResponse(content=PASSWORD_RESET_HTML.replace("{{TOKEN}}", token))
+
+
+# ─── Password Reset Confirm (public, token-based) ─────────────────────────
+
+class PasswordResetConfirm(BaseModel):
+    token: str = Field(..., description="Reset token from email link")
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+@app.post("/api/password-reset/confirm")
+async def confirm_password_reset(payload: PasswordResetConfirm):
+    """Validate reset token and update password in Google Workspace."""
+    from production.integrations import password_reset as password_reset_module
+
+    result = await password_reset_module.validate_and_reset(payload.token, payload.new_password)
+    if result["success"]:
+        return {"status": "success", "message": "Password updated successfully."}
+    raise HTTPException(status_code=400, detail=result["error"])
+
+
+# ─── Admin: Trigger Password Reset ────────────────────────────────────────
+
+class PasswordResetRequest(BaseModel):
+    email: str = Field(..., description="Employee email address")
+
+
+@app.post("/api/admin/password-reset")
+async def admin_trigger_password_reset(payload: PasswordResetRequest, request: Request):
+    """Admin endpoint: send password reset email to an existing employee."""
+    if not await verify_admin_auth(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    from production.integrations import password_reset as password_reset_module
+
+    token_plain, token_hash = password_reset_module.generate_reset_token()
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
+
+    await password_reset_module.create_reset_record(payload.email, token_hash, expires_at)
+
+    reset_link = f"{settings.app_base_url}/password-reset?token={token_plain}"
+    success = await password_reset_module.send_reset_email(payload.email, reset_link)
+
+    if not success:
+        raise HTTPException(status_code=500, detail="Failed to send reset email")
+
+    return {"status": "sent", "email": payload.email}
+
+
+# ─── Admin: Employee Onboarding ───────────────────────────────────────────
+
+class EmployeeOnboardRequest(BaseModel):
+    first_name: str = Field(..., min_length=1, max_length=100)
+    last_name: str = Field(..., min_length=1, max_length=100)
+    email: str = Field(..., description="Full email address")
+    department: str = Field("", description="Organizational unit path")
+
+
+@app.post("/api/admin/employee/onboard")
+async def admin_onboard_employee(payload: EmployeeOnboardRequest, request: Request, background_tasks: BackgroundTasks):
+    """Admin endpoint: create Google Workspace user and send password reset email."""
+    if not await verify_admin_auth(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    import secrets
+    from production.integrations.google_workspace import GoogleWorkspaceAdmin
+    from production.integrations import password_reset as password_reset_module
+
+    workspace = GoogleWorkspaceAdmin()
+    temp_password = secrets.token_urlsafe(16)
+
+    try:
+        workspace.create_user(
+            first_name=payload.first_name,
+            last_name=payload.last_name,
+            email=payload.email,
+            password=temp_password,
+            org_unit=payload.department or None,
+        )
+    except Exception as exc:
+        logger.error("workspace_user_creation_failed", email=payload.email, error=str(exc))
+        raise HTTPException(status_code=500, detail=f"Failed to create Workspace user: {str(exc)}")
+
+    token_plain, token_hash = password_reset_module.generate_reset_token()
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
+    await password_reset_module.create_reset_record(payload.email, token_hash, expires_at)
+
+    reset_link = f"{settings.app_base_url}/password-reset?token={token_plain}"
+
+    async def _send_welcome():
+        from production.channels.gmail_handler import GmailHandler
+        handler = GmailHandler()
+        body = (
+            f"Welcome to {settings.company_name}!\n\n"
+            f"Your account ({payload.email}) has been created.\n"
+            f"Click the link below to set your permanent password:\n\n"
+            f"{reset_link}\n\n"
+            f"This link expires in 24 hours.\n\n"
+            f"— {settings.company_name} IT Team"
+        )
+        await handler.send_reply(
+            to_email=payload.email,
+            subject=f"Welcome to {settings.company_name} — Set Your Password",
+            body=body,
+        )
+
+    background_tasks.add_task(_send_welcome)
+
+    return {
+        "status": "created",
+        "email": payload.email,
+        "message": "Employee account created. Welcome email with password reset link is being sent.",
+    }

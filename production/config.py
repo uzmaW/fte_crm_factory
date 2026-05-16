@@ -66,6 +66,22 @@ class Settings(BaseSettings):
     escalation_slack_webhook: str = Field("")
     escalation_email: str = Field("")
 
+    # reCAPTCHA v3
+    recaptcha_site_key: str = Field("")
+    recaptcha_secret_key: str = Field("")
+    recaptcha_min_score: float = Field(0.5)
+
+    # Google Workspace Admin
+    google_workspace_domain: str = Field("")
+    google_workspace_service_account_file: str = Field("credentials/workspace-sa.json")
+    google_workspace_admin_email: str = Field("")
+    app_base_url: str = Field("http://localhost:8000")
+
+    # Admin auth
+    admin_api_key: str = Field("")
+    admin_jwt_secret: str = Field("")
+    admin_jwt_expiry_minutes: int = Field(60)
+
 
 @lru_cache()
 def get_settings() -> Settings:

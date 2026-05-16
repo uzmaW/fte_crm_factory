@@ -157,6 +157,22 @@ CREATE INDEX IF NOT EXISTS idx_metrics_channel
     ON metrics(channel, recorded_at DESC);
 
 -- --------------------------------------------------------
+-- PASSWORD RESET TOKENS TABLE
+-- Secure token storage for employee password resets
+-- --------------------------------------------------------
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    email           VARCHAR(255) NOT NULL,
+    token_hash      VARCHAR(255) NOT NULL UNIQUE,
+    expires_at      TIMESTAMPTZ NOT NULL,
+    used            BOOLEAN DEFAULT FALSE,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_reset_tokens_email ON password_reset_tokens(email);
+CREATE INDEX IF NOT EXISTS idx_reset_tokens_expires ON password_reset_tokens(expires_at);
+
+-- --------------------------------------------------------
 -- SEED DATA: Knowledge Base articles
 -- --------------------------------------------------------
 INSERT INTO knowledge_base (title, content, category, tags) VALUES

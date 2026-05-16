@@ -374,3 +374,55 @@ async def record_metric(
             channel, processing_latency_ms, knowledge_search_latency_ms,
             sentiment_score, escalated, escalation_reason, tool_calls, success, error_message,
         )
+
+
+# ──────────────────────────────────────────────
+# PASSWORD RESET TOKEN QUERIES
+# ──────────────────────────────────────────────
+
+async def create_password_reset_token(email: str, token_hash: str, expires_at) -> Dict:
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO password_reset_tokens (email, token_hash, expires_at)
+            VALUES ($1, $2, $3)
+            RETURNING *
+            """,
+            email, token_hash, expires_at,
+        )
+        return dict(row)
+
+
+async def get_password_reset_token(token_hash: str) -> Optional[Dict]:
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT email, token_hash, expires_at, used
+            FROM password_reset_tokens
+            WHERE token_hash = $1
+            """,
+            token_hash,
+        )
+        return dict(row) if row else None
+
+
+async def mark_reset_token_used(token_hash: str) -> None:
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE password_reset_tokens SET used = TRUE WHERE token_hash = $1",
+            token_hash,
+        )
+
+
+async def cleanup_expired_reset_tokens() -> int:
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            "DELETE FROM password_reset_tokens WHERE expires_at < NOW() OR used = TRUE"
+        )
+        deleted = int(result.split()[-1]) if result else 0
+        logger.info("expired_tokens_cleaned", count=deleted)
+        return deleted
